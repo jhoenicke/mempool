@@ -6,10 +6,8 @@ Please report security issues privately by email to
 **hoenicke@gmail.com**, not in a public issue.
 
 If you want to encrypt your report, you can use my PGP key
-<https://jhoenicke.de/gpg-hoenicke.txt>, fingerprint
-`088F 8EB2 D57A F4D6 4C40  A5EA 90AC 201D 7BFE 5D13`.
-It is an old key; if your tools refuse it, send a plain email first and
-we can find another way.
+<https://jhoenicke.de/84180980FD680471.asc>, fingerprint
+`F932 ED52 8902 3ACD 2883  08FB 8418 0980 FD68 0471`.
 
 Please include what is affected, how to reproduce it, and what an
 attacker could achieve.
