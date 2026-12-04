@@ -3,8 +3,9 @@
 Keeps its own copy of an Ethereum node's pending transactions, grouped by
 sender, and serves the per-minute sample in the `mempool.log` format.  Unlike
 `geth txpool.inspect`, it is not limited by the node's pool size: transactions
-the node evicts stay until they are mined, replaced, or not reported by the node
-for `-lifetime` (default 12h).
+the node evicts stay until they are mined, replaced, no longer covered by the
+sender's balance, or not reported by the node for `-lifetime` (default 720h,
+i.e. 30 days).
 
 It follows the node over websocket or IPC:
 
@@ -16,6 +17,10 @@ It follows the node over websocket or IPC:
 - `eth_subscribe newHeads` + `eth_getBlockByHash` to raise the senders' nonces
   and drop mined txs.  EIP-7702 authorities and, after a reorg or a missed block,
   all senders get their nonce requeried with `eth_getTransactionCount`.
+- `eth_getBalance` every hour for the senders of txs the node hasn't reported
+  for 20 minutes (e.g. after a node restart or eviction).  Like the node, it
+  drops a tx whose cost (value + gas × fee cap) exceeds the sender's balance,
+  and the sender's unreported txs after it, which now follow a nonce gap.
 
 Txs are bucketed into the 70 fee levels of the eth `ranges` in
 `web/queue/mempoolv2.js` (0 to 1000 gwei), like `parse_inspect.pl` does: by the minimum fee cap

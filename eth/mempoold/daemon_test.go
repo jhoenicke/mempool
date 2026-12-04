@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -47,6 +48,7 @@ func jsonHead(n uint64) map[string]any {
 type fakeNode struct {
 	mu       sync.Mutex
 	nonces   map[common.Address]uint64
+	balances map[common.Address]*big.Int
 	txpool   map[string]any
 	blocks   map[common.Hash][]any
 	head     uint64
@@ -92,6 +94,15 @@ func (f *fakeNode) GetTransactionCount(addr common.Address, at json.RawMessage) 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return fmt.Sprintf("0x%x", f.nonces[addr])
+}
+
+func (f *fakeNode) GetBalance(addr common.Address, at json.RawMessage) *hexutil.Big {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if b := f.balances[addr]; b != nil {
+		return (*hexutil.Big)(b)
+	}
+	return new(hexutil.Big)
 }
 
 type fakeTxpool struct{ f *fakeNode }
@@ -225,7 +236,7 @@ func TestDaemon(t *testing.T) {
 func TestEvictAndPersist(t *testing.T) {
 	p := newPool()
 	p.add(alice, 0, tx{Gas: 1, FeeCap: 5}, true)
-	p.add(alice, 1, tx{Gas: 1, FeeCap: 50}, true)
+	p.add(alice, 1, tx{Gas: 1, FeeCap: 50, Cost: big.NewInt(1e18)}, true)
 	p.add(bob, 0, tx{Gas: 1, FeeCap: 2, LastSeen: 100}, true)
 	p.add(bob, 1, tx{Gas: 1, FeeCap: 1}, true)
 	p.lookedUp(alice, 0, true)
@@ -244,11 +255,92 @@ func TestEvictAndPersist(t *testing.T) {
 	if err := load(q, path); err != nil {
 		t.Fatal(err)
 	}
-	if q.numTxs != 2 || q.accounts[alice].Txs[1].FeeCap != 50 {
+	if q.numTxs != 2 || q.accounts[alice].Txs[1].FeeCap != 50 ||
+		q.accounts[alice].Txs[1].Cost.Cmp(big.NewInt(1e18)) != 0 || q.accounts[alice].Txs[0].Cost != nil {
 		t.Fatalf("loaded %+v", q.accounts[alice])
 	}
 	q.expire(1)
 	if q.numTxs != 0 || len(q.accounts) != 0 {
 		t.Fatalf("expire left %d txs", q.numTxs)
 	}
+}
+
+func TestCheckBalance(t *testing.T) {
+	p := newPool()
+	cost := func(c int64) *big.Int { return big.NewInt(c) }
+	p.add(alice, 0, tx{Gas: 1, FeeCap: 1, LastSeen: 10, Cost: cost(50)}, true)
+	p.add(alice, 1, tx{Gas: 1, FeeCap: 1, LastSeen: 10, Cost: cost(150)}, true)
+	p.add(alice, 2, tx{Gas: 1, FeeCap: 1, LastSeen: 100, Cost: cost(10)}, true) // still reported
+	p.add(alice, 3, tx{Gas: 1, FeeCap: 1, LastSeen: 10, Cost: cost(10)}, true)
+	p.add(bob, 0, tx{Gas: 1, FeeCap: 1, LastSeen: 100, Cost: cost(500)}, true)
+	p.add(bob, 1, tx{Gas: 1, FeeCap: 1, LastSeen: 10}, true) // cost unknown
+	if got := len(p.unseenSenders(50)); got != 1 {
+		t.Fatalf("unseenSenders = %d, want 1 (alice)", got)
+	}
+	// alice can pay nonce 0, but not 1; 3 follows the gap; 2 is reported
+	if n := p.checkBalance(alice, big.NewInt(100), 50); n != 2 {
+		t.Fatalf("dropped %d, want 2", n)
+	}
+	acc := p.accounts[alice]
+	if _, ok := acc.Txs[0]; !ok || len(acc.Txs) != 2 || p.numTxs != 4 {
+		t.Fatalf("left %v, numTxs %d", acc.Txs, p.numTxs)
+	}
+	// reported or unknown cost: kept
+	if n := p.checkBalance(bob, big.NewInt(0), 50); n != 0 {
+		t.Fatalf("dropped %d of bob's txs", n)
+	}
+}
+
+func TestDaemonBalanceCheck(t *testing.T) {
+	defer func(i, u time.Duration) { balanceInterval, unseenAfter = i, u }(balanceInterval, unseenAfter)
+	balanceInterval = 50 * time.Millisecond
+	unseenAfter = -time.Hour // every tx counts as unreported
+
+	f := &fakeNode{
+		nonces: map[common.Address]uint64{alice: 5},
+		// pays nonce 5 (21000 gas * 10 gwei), but not nonce 6 (20 gwei + 1 wei)
+		balances: map[common.Address]*big.Int{alice: big.NewInt(300000e9)},
+		head:     100,
+		blocks:   map[common.Hash][]any{},
+		txpool: map[string]any{
+			"pending": map[string]any{
+				alice.Hex(): map[string]any{
+					"5": "0x00000000000000000000000000000000000000b0: 0 wei + 21000 gas × 10000000000 wei",
+					"6": "contract creation: 1 wei + 21000 gas × 20000000000 wei",
+				},
+			},
+			"queued": map[string]any{},
+		},
+	}
+	srv := rpc.NewServer()
+	srv.RegisterName("eth", f)
+	srv.RegisterName("txpool", fakeTxpool{f})
+	hs := httptest.NewServer(srv.WebsocketHandler([]string{"*"}))
+	defer hs.Close()
+
+	d := &daemon{url: "ws://" + hs.Listener.Addr().String(), pool: newPool()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go d.run(ctx)
+	waitFor(t, "sync", func() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.ready })
+	waitFor(t, "balance check", func() bool { return levels(d) == "10:1" })
+
+	// bob's tx costs 21000 gas * 3 gwei + 1 ether
+	bobTx := jsonTx(bob, 0, 3)
+	bobTx["value"] = "0xde0b6b3a7640000"
+	f.mu.Lock()
+	f.balances[bob] = big.NewInt(21000*3e9 + 1e18)
+	f.mu.Unlock()
+	f.notify(0, bobTx)
+	waitFor(t, "bob's tx", func() bool { return levels(d) == "3:1 10:1" })
+	time.Sleep(3 * balanceInterval)
+	if got := levels(d); got != "3:1 10:1" {
+		t.Fatalf("bob can pay, but got %s", got)
+	}
+	// bob spends one wei too much elsewhere
+	f.mu.Lock()
+	f.balances[bob] = big.NewInt(21000*3e9 + 1e18 - 1)
+	f.mu.Unlock()
+	waitFor(t, "bob's tx dropped", func() bool { return levels(d) == "10:1" })
 }
