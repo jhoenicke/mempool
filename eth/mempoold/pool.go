@@ -2,6 +2,8 @@ package main
 
 import (
 	"math"
+	"math/big"
+	"slices"
 	"sort"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -21,6 +23,9 @@ type tx struct {
 	Gas      uint64
 	FeeCap   float64 // max fee per gas (gas price for legacy txs) in gwei
 	LastSeen int64   // unix time the node last reported this tx
+	// Cost is what the sender must hold for the tx to be valid, in wei:
+	// value + gas * fee cap (+ blob gas * blob fee cap).  Nil if unknown.
+	Cost *big.Int
 }
 
 type account struct {
@@ -142,6 +147,55 @@ func (p *pool) expire(cutoff int64) {
 			delete(p.accounts, addr)
 		}
 	}
+}
+
+// unseenSenders returns the senders that have a transaction with a known
+// cost that the node has not reported since cutoff.
+func (p *pool) unseenSenders(cutoff int64) []common.Address {
+	var addrs []common.Address
+	for addr, acc := range p.accounts {
+		for _, t := range acc.Txs {
+			if t.LastSeen < cutoff && t.Cost != nil {
+				addrs = append(addrs, addr)
+				break
+			}
+		}
+	}
+	return addrs
+}
+
+// checkBalance drops the transactions of addr the node has not reported
+// since cutoff and whose cost exceeds the sender's balance, like the node
+// drops them.  The later transactions can't be mined either until the
+// gap is filled, so the unreported ones are dropped, too.  Transactions
+// the node still reports are kept: it vouches for them.  Returns the
+// number of dropped transactions.
+func (p *pool) checkBalance(addr common.Address, balance *big.Int, cutoff int64) int {
+	acc := p.accounts[addr]
+	if acc == nil {
+		return 0
+	}
+	nonces := make([]uint64, 0, len(acc.Txs))
+	for n := range acc.Txs {
+		nonces = append(nonces, n)
+	}
+	slices.Sort(nonces)
+	dropped := 0
+	for _, n := range nonces {
+		t := acc.Txs[n]
+		if t.LastSeen >= cutoff {
+			continue
+		}
+		if dropped > 0 || (t.Cost != nil && t.Cost.Cmp(balance) > 0) {
+			delete(acc.Txs, n)
+			p.numTxs--
+			dropped++
+		}
+	}
+	if len(acc.Txs) == 0 {
+		delete(p.accounts, addr)
+	}
+	return dropped
 }
 
 // walk calls f for every transaction with its effective fee: the minimum

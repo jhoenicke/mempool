@@ -24,7 +24,7 @@ var (
 	nodeURL  = flag.String("node", "ws://127.0.0.1:8546", "node's websocket URL or IPC path")
 	listen   = flag.String("listen", "127.0.0.1:8549", "address to serve /stats and /status on")
 	state    = flag.String("state", "mempoold.state", "file the pool is saved to")
-	lifetime = flag.Duration("lifetime", 12*time.Hour, "drop txs the node hasn't reported for this long")
+	lifetime = flag.Duration("lifetime", 30*24*time.Hour, "drop txs the node hasn't reported for this long")
 	maxTxs   = flag.Int("maxtxs", 1000000, "maximum number of txs to keep")
 	samples  = flag.String("samples", "", "file to append a sample to after the first block of each minute")
 	hook     = flag.String("exec", "", "shell command to run after each sample, e.g. push.sh")

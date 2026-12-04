@@ -20,8 +20,18 @@ import (
 )
 
 const (
-	lookupBatch  = 500              // nonce queries per JSON-RPC batch
+	lookupBatch  = 500              // nonce and balance queries per JSON-RPC batch
 	syncInterval = 10 * time.Minute // how often to merge txpool_inspect
+	blobGas      = 1 << 17          // gas per blob (EIP-4844)
+)
+
+var (
+	// balanceInterval is how often the balances of the senders of txs the
+	// node no longer reports are checked; unseenAfter is how long a tx
+	// must be unreported to be checked (longer than syncInterval, so the
+	// txs the node still has are refreshed in between).
+	balanceInterval = time.Hour
+	unseenAfter     = 2 * syncInterval
 )
 
 type header struct {
@@ -38,6 +48,9 @@ type rpcTx struct {
 	Gas               hexutil.Uint64               `json:"gas"`
 	GasPrice          *hexutil.Big                 `json:"gasPrice"`
 	MaxFeePerGas      *hexutil.Big                 `json:"maxFeePerGas"`
+	Value             *hexutil.Big                 `json:"value"`
+	MaxFeePerBlobGas  *hexutil.Big                 `json:"maxFeePerBlobGas"`
+	BlobHashes        []common.Hash                `json:"blobVersionedHashes"`
 	AuthorizationList []types.SetCodeAuthorization `json:"authorizationList"`
 }
 
@@ -47,11 +60,20 @@ func (t *rpcTx) tx(now int64) tx {
 		price = t.GasPrice
 	}
 	var gwei float64
+	cost := new(big.Int)
 	if price != nil {
 		gwei, _ = new(big.Float).SetInt(price.ToInt()).Float64()
 		gwei /= 1e9
+		cost.Mul(price.ToInt(), new(big.Int).SetUint64(uint64(t.Gas)))
 	}
-	return tx{Gas: uint64(t.Gas), FeeCap: gwei, LastSeen: now}
+	if t.Value != nil {
+		cost.Add(cost, t.Value.ToInt())
+	}
+	if t.MaxFeePerBlobGas != nil {
+		blobs := new(big.Int).SetUint64(uint64(len(t.BlobHashes)) * blobGas)
+		cost.Add(cost, blobs.Mul(blobs, t.MaxFeePerBlobGas.ToInt()))
+	}
+	return tx{Gas: uint64(t.Gas), FeeCap: gwei, LastSeen: now, Cost: cost}
 }
 
 type daemon struct {
@@ -114,6 +136,7 @@ func (d *daemon) run(ctx context.Context) error {
 	g.Go(func() error { return d.followHeads(ctx, c, hsub, heads) })
 	g.Go(func() error { return d.lookupNonces(ctx, c) })
 	g.Go(func() error { return d.syncTxpool(ctx, c) })
+	g.Go(func() error { return d.checkBalances(ctx, c) })
 	return g.Wait()
 }
 
@@ -260,9 +283,9 @@ func (d *daemon) lookupNonces(ctx context.Context, c *rpc.Client) error {
 	}
 }
 
-// inspectRe matches the gas and gas price at the end of a txpool_inspect
-// entry: "<to>: <value> wei + <gas> gas × <gasprice> wei".
-var inspectRe = regexp.MustCompile(`(\d+) gas \S+ (\d+) wei$`)
+// inspectRe matches the value, gas and gas price at the end of a
+// txpool_inspect entry: "<to>: <value> wei + <gas> gas × <gasprice> wei".
+var inspectRe = regexp.MustCompile(`(\d+) wei \+ (\d+) gas \S+ (\d+) wei$`)
 
 // syncTxpool periodically merges the node's whole pool: initially to learn
 // the txs that were pending before we subscribed, later to refresh LastSeen
@@ -301,10 +324,16 @@ func (d *daemon) syncTxpool(ctx context.Context, c *rpc.Client) error {
 					if err != nil || m == nil {
 						continue
 					}
-					gas, _ := strconv.ParseUint(m[1], 10, 64)
-					wei, _ := strconv.ParseFloat(m[2], 64)
+					value, _ := new(big.Int).SetString(m[1], 10)
+					gas, _ := strconv.ParseUint(m[2], 10, 64)
+					price, _ := new(big.Int).SetString(m[3], 10)
+					gwei, _ := new(big.Float).SetInt(price).Float64()
+					// The blob fee of blob txs is missing, which only
+					// underestimates the cost.
+					cost := price.Mul(price, new(big.Int).SetUint64(gas))
+					cost.Add(cost, value)
 					// the subscription may already have delivered a replacement
-					d.pool.add(from, n, tx{Gas: gas, FeeCap: wei / 1e9, LastSeen: now}, false)
+					d.pool.add(from, n, tx{Gas: gas, FeeCap: gwei / 1e9, LastSeen: now, Cost: cost}, false)
 				}
 			}
 		}
@@ -316,5 +345,69 @@ func (d *daemon) syncTxpool(ctx context.Context, c *rpc.Client) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+}
+
+// checkBalances periodically drops the txs the node no longer reports
+// whose sender can't pay for them any more.  The node drops such txs
+// itself, but we keep the txs the node forgets, e.g. when it restarts or
+// evicts them, so we must check them ourselves.
+func (d *daemon) checkBalances(ctx context.Context, c *rpc.Client) error {
+	ticker := time.NewTicker(balanceInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		cutoff := time.Now().Add(-unseenAfter).Unix()
+		d.mu.Lock()
+		addrs := d.pool.unseenSenders(cutoff)
+		ready := d.ready
+		d.mu.Unlock()
+		if !ready {
+			continue
+		}
+		checked, dropped, retries := 0, 0, 0
+		for len(addrs) > 0 {
+			chunk := addrs[:min(len(addrs), lookupBatch)]
+			d.mu.Lock()
+			head := d.head
+			d.mu.Unlock()
+			balances := make([]hexutil.Big, len(chunk))
+			batch := make([]rpc.BatchElem, len(chunk))
+			at := map[string]any{"blockHash": head.Hash}
+			for i, addr := range chunk {
+				batch[i] = rpc.BatchElem{
+					Method: "eth_getBalance",
+					Args:   []any{addr, at},
+					Result: &balances[i],
+				}
+			}
+			if err := c.BatchCallContext(ctx, batch); err != nil {
+				return fmt.Errorf("eth_getBalance: %w", err)
+			}
+			d.mu.Lock()
+			// A new block may have raised a balance: query the chunk
+			// again, or leave it to the next round.
+			same := d.head.Hash == head.Hash
+			if same {
+				for i, addr := range chunk {
+					if batch[i].Error == nil {
+						checked++
+						dropped += d.pool.checkBalance(addr, balances[i].ToInt(), cutoff)
+					}
+				}
+			}
+			d.mu.Unlock()
+			if same || retries == 3 {
+				addrs = addrs[len(chunk):]
+				retries = 0
+			} else {
+				retries++
+			}
+		}
+		log.Printf("balance check: %d senders, dropped %d txs", checked, dropped)
 	}
 }
