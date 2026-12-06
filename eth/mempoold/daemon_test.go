@@ -52,6 +52,8 @@ type fakeNode struct {
 	txpool   map[string]any
 	blocks   map[common.Hash][]any
 	head     uint64
+	besu     bool  // reject geth's newPendingTransactions parameter
+	besuPool []any // served by txpool_besuPendingTransactions
 	notifier [2]*rpc.Notifier
 	subs     [2]*rpc.Subscription // pending, heads
 }
@@ -64,7 +66,11 @@ func (f *fakeNode) subscribe(ctx context.Context, i int) (*rpc.Subscription, err
 	return f.subs[i], nil
 }
 
-func (f *fakeNode) NewPendingTransactions(ctx context.Context, full bool) (*rpc.Subscription, error) {
+func (f *fakeNode) NewPendingTransactions(ctx context.Context, opts json.RawMessage) (*rpc.Subscription, error) {
+	var full bool
+	if json.Unmarshal(opts, &full) == nil && f.besu {
+		return nil, fmt.Errorf("invalid params")
+	}
 	return f.subscribe(ctx, 0)
 }
 
@@ -111,6 +117,16 @@ func (t fakeTxpool) Inspect() map[string]any {
 	t.f.mu.Lock()
 	defer t.f.mu.Unlock()
 	return t.f.txpool
+}
+
+type fakeBesuTxpool struct{ f *fakeNode }
+
+func (t fakeBesuTxpool) Inspect() map[string]any { return fakeTxpool(t).Inspect() }
+
+func (t fakeBesuTxpool) BesuPendingTransactions(numResults int) []any {
+	t.f.mu.Lock()
+	defer t.f.mu.Unlock()
+	return t.f.besuPool[:min(numResults, len(t.f.besuPool))]
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -343,4 +359,65 @@ func TestDaemonBalanceCheck(t *testing.T) {
 	f.balances[bob] = big.NewInt(21000*3e9 + 1e18 - 1)
 	f.mu.Unlock()
 	waitFor(t, "bob's tx dropped", func() bool { return levels(d) == "10:1" })
+}
+
+// besuInspect is a txpool_inspect reply as Besu sends it.
+var besuInspect = map[string]any{
+	"pending": map[string]any{
+		alice.Hex(): map[string]any{
+			"5": "{sequence: 1, addedAt: 1796576058253, isLocal=false, hasPriority=false, score=127, 0x4d59={MessageCall, 5, " + alice.Hex() + ", EIP1559, mf: 10.00 gwei, pf: 1.00 gwei, gl: 21000, v: 0 wei, to: 0xd5a6b33dd985e4f874166e5a41f1a8f75d05f81b}}",
+		},
+	},
+}
+
+func TestDaemonBesu(t *testing.T) {
+	for _, tc := range []struct {
+		txpool any // txpool API: nil, fakeTxpool or fakeBesuTxpool
+		method string
+		want   string
+	}{
+		{"besu", txpoolBesu, "10:1"}, // alice can't pay for nonce 6
+		{"inspect", "none", ""},      // Besu's txpool_inspect alone is useless
+		{nil, "none", ""},
+	} {
+		f := &fakeNode{
+			nonces:   map[common.Address]uint64{alice: 5},
+			head:     100,
+			blocks:   map[common.Hash][]any{},
+			besu:     true,
+			besuPool: []any{jsonTx(alice, 5, 10), jsonTx(alice, 6, 20), jsonTx(alice, 7, 10)},
+			txpool:   besuInspect,
+			// pays nonce 5 and 7 (21000 gas * 10 gwei), but not 6 (20 gwei)
+			balances: map[common.Address]*big.Int{alice: big.NewInt(300000e9)},
+		}
+		srv := rpc.NewServer()
+		srv.RegisterName("eth", f)
+		switch tc.txpool {
+		case "besu":
+			srv.RegisterName("txpool", fakeBesuTxpool{f})
+		case "inspect":
+			srv.RegisterName("txpool", fakeTxpool{f})
+		}
+		hs := httptest.NewServer(srv.WebsocketHandler([]string{"*"}))
+		defer hs.Close()
+
+		d := &daemon{url: "ws://" + hs.Listener.Addr().String(), pool: newPool()}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go d.run(ctx)
+
+		waitFor(t, "sync", func() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.ready })
+		d.mu.Lock()
+		got := d.txpool
+		d.mu.Unlock()
+		if got != tc.method {
+			t.Fatalf("txpool = %q, want %q", got, tc.method)
+		}
+		if got := levels(d); got != tc.want {
+			t.Fatalf("after sync (txpool %s): %q, want %q", tc.method, got, tc.want)
+		}
+		// the subscription works with Besu's parameter
+		f.notify(0, jsonTx(bob, 0, 3))
+		waitFor(t, "pending tx", func() bool { return strings.HasPrefix(levels(d), "3:1") })
+	}
 }

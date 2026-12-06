@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"math/big"
 	"regexp"
 	"strconv"
@@ -21,7 +22,7 @@ import (
 
 const (
 	lookupBatch  = 500              // nonce and balance queries per JSON-RPC batch
-	syncInterval = 10 * time.Minute // how often to merge txpool_inspect
+	syncInterval = 10 * time.Minute // how often to merge the node's pool
 	blobGas      = 1 << 17          // gas per blob (EIP-4844)
 )
 
@@ -76,17 +77,35 @@ func (t *rpcTx) tx(now int64) tx {
 	return tx{Gas: uint64(t.Gas), FeeCap: gwei, LastSeen: now, Cost: cost}
 }
 
+// serialClient makes the calls on a connection one at a time.
+type serialClient struct {
+	mu sync.Mutex
+	c  *rpc.Client
+}
+
+func (s *serialClient) CallContext(ctx context.Context, result any, method string, args ...any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.c.CallContext(ctx, result, method, args...)
+}
+
+func (s *serialClient) BatchCallContext(ctx context.Context, b []rpc.BatchElem) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.c.BatchCallContext(ctx, b)
+}
+
 type daemon struct {
 	url     string
 	samples string // file to append the per-minute samples to
 	hook    string // shell command to run after each sample
 
-	mu       sync.Mutex
-	pool     *pool
-	head     header // latest block processed
-	synced   bool   // txpool_inspect was merged since connecting
-	ready    bool   // synced and all nonces looked up once: stats are valid
-	noTxpool bool   // node has no txpool_inspect
+	mu     sync.Mutex
+	pool   *pool
+	head   header // latest block processed
+	synced bool   // the node's pool was merged since connecting
+	ready  bool   // synced and all nonces looked up once: stats are valid
+	txpool string // method syncTxpool uses, "none" if the node has none
 
 	lastMinute  int64 // unix minute of the last block sampled
 	hookRunning bool
@@ -95,11 +114,21 @@ type daemon struct {
 
 // run connects to the node and follows it until an error occurs.
 func (d *daemon) run(ctx context.Context) error {
-	c, err := rpc.DialOptions(ctx, d.url, rpc.WithWebsocketMessageSizeLimit(1<<30))
-	if err != nil {
-		return err
+	// Each subscription gets its own connection, and the calls a third one,
+	// on which only one call is outstanding at a time: Besu streams a reply
+	// in several websocket frames and may send a notification or another
+	// reply in between, which breaks the connection ("websocket: data
+	// before FIN").
+	var clients [3]*rpc.Client
+	for i := range clients {
+		c, err := rpc.DialOptions(ctx, d.url, rpc.WithWebsocketMessageSizeLimit(1<<30))
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		clients[i] = c
 	}
-	defer c.Close()
+	c, pc, hc := &serialClient{c: clients[0]}, clients[1], clients[2]
 
 	var head header
 	if err := c.CallContext(ctx, &head, "eth_getBlockByNumber", "latest", false); err != nil {
@@ -112,12 +141,12 @@ func (d *daemon) run(ctx context.Context) error {
 	d.pool.forget()
 	d.mu.Unlock()
 
-	// Subscribe before fetching txpool_inspect, so no tx falls in between.
+	// Subscribe before fetching the node's pool, so no tx falls in between.
 	pending := make(chan json.RawMessage, 4096)
-	psub, err := c.EthSubscribe(ctx, pending, "newPendingTransactions", true)
+	psub, err := pc.EthSubscribe(ctx, pending, "newPendingTransactions", true)
 	if err != nil {
 		// Besu wants an options object instead of a bool
-		psub, err = c.EthSubscribe(ctx, pending, "newPendingTransactions",
+		psub, err = pc.EthSubscribe(ctx, pending, "newPendingTransactions",
 			map[string]bool{"includeTransactions": true})
 	}
 	if err != nil {
@@ -125,7 +154,7 @@ func (d *daemon) run(ctx context.Context) error {
 	}
 	defer psub.Unsubscribe()
 	heads := make(chan header, 64)
-	hsub, err := c.EthSubscribe(ctx, heads, "newHeads")
+	hsub, err := hc.EthSubscribe(ctx, heads, "newHeads")
 	if err != nil {
 		return fmt.Errorf("subscribe newHeads: %w", err)
 	}
@@ -162,7 +191,7 @@ func (d *daemon) receivePending(ctx context.Context, sub *rpc.ClientSubscription
 
 // followHeads removes the transactions included in new blocks by raising
 // their senders' nonces.
-func (d *daemon) followHeads(ctx context.Context, c *rpc.Client, sub *rpc.ClientSubscription, ch chan header) error {
+func (d *daemon) followHeads(ctx context.Context, c *serialClient, sub *rpc.ClientSubscription, ch chan header) error {
 	for {
 		var h header
 		select {
@@ -222,7 +251,7 @@ func (d *daemon) followHeads(ctx context.Context, c *rpc.Client, sub *rpc.Client
 
 // lookupNonces queries the nonces of new senders, or of all senders after a
 // reorg, in batches at the current head.
-func (d *daemon) lookupNonces(ctx context.Context, c *rpc.Client) error {
+func (d *daemon) lookupNonces(ctx context.Context, c *serialClient) error {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -287,58 +316,58 @@ func (d *daemon) lookupNonces(ctx context.Context, c *rpc.Client) error {
 // txpool_inspect entry: "<to>: <value> wei + <gas> gas × <gasprice> wei".
 var inspectRe = regexp.MustCompile(`(\d+) wei \+ (\d+) gas \S+ (\d+) wei$`)
 
+// The methods syncTxpool can fetch the node's whole pool with.
+const (
+	txpoolInspect = "txpool_inspect"                 // geth
+	txpoolBesu    = "txpool_besuPendingTransactions" // Besu
+	besuMaxTxs    = 1 << 24                          // numResults for txpoolBesu
+)
+
+// errUnparsable means a txpool_inspect reply had entries, but none in
+// geth's format (Besu has txpool_inspect, but its entries are a debug dump
+// with rounded values).
+var errUnparsable = errors.New("no entry in geth's format")
+
 // syncTxpool periodically merges the node's whole pool: initially to learn
 // the txs that were pending before we subscribed, later to refresh LastSeen
 // of the txs the node still has and to catch anything we missed.
-// txpool_inspect has all we need: for EIP-1559 txs its gas price is the fee
-// cap.  It is much smaller than txpool_content, which over a slow link can
-// exceed geth's 10s write timeout and then arrives truncated.
-func (d *daemon) syncTxpool(ctx context.Context, c *rpc.Client) error {
+// It uses Besu's txpool_besuPendingTransactions or, if the node lacks it,
+// geth's txpool_inspect; with neither, it relies on the subscription alone.
+func (d *daemon) syncTxpool(ctx context.Context, c *serialClient) error {
+	methods := []string{txpoolBesu, txpoolInspect}
 	for {
-		var content struct {
-			Pending map[common.Address]map[string]string `json:"pending"`
-			Queued  map[common.Address]map[string]string `json:"queued"`
-		}
-		err := c.CallContext(ctx, &content, "txpool_inspect")
-		var rpcErr rpc.Error
-		if errors.As(err, &rpcErr) {
-			// e.g. Besu: rely on the subscription alone
-			d.mu.Lock()
-			if !d.noTxpool {
-				log.Printf("txpool_inspect not available: %v", err)
-				d.noTxpool = true
+		for len(methods) > 0 {
+			var err error
+			switch methods[0] {
+			case txpoolInspect:
+				err = d.mergeInspect(ctx, c)
+			case txpoolBesu:
+				err = d.mergeBesu(ctx, c)
 			}
-			d.synced = true
-			d.mu.Unlock()
-			return nil
-		} else if err != nil {
-			return fmt.Errorf("txpool_inspect: %w", err)
+			var rpcErr rpc.Error
+			if errors.As(err, &rpcErr) || errors.Is(err, errUnparsable) {
+				// method missing, API not enabled or reply in an
+				// unknown format: try the next one
+				log.Printf("%s not available: %v", methods[0], err)
+				methods = methods[1:]
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("%s: %w", methods[0], err)
+			}
+			break
 		}
-		now := time.Now().Unix()
 		d.mu.Lock()
-		for _, txs := range []map[common.Address]map[string]string{content.Pending, content.Queued} {
-			for from, byNonce := range txs {
-				for nonce, entry := range byNonce {
-					n, err := strconv.ParseUint(nonce, 10, 64)
-					m := inspectRe.FindStringSubmatch(entry)
-					if err != nil || m == nil {
-						continue
-					}
-					value, _ := new(big.Int).SetString(m[1], 10)
-					gas, _ := strconv.ParseUint(m[2], 10, 64)
-					price, _ := new(big.Int).SetString(m[3], 10)
-					gwei, _ := new(big.Float).SetInt(price).Float64()
-					// The blob fee of blob txs is missing, which only
-					// underestimates the cost.
-					cost := price.Mul(price, new(big.Int).SetUint64(gas))
-					cost.Add(cost, value)
-					// the subscription may already have delivered a replacement
-					d.pool.add(from, n, tx{Gas: gas, FeeCap: gwei / 1e9, LastSeen: now, Cost: cost}, false)
-				}
-			}
+		if len(methods) > 0 {
+			d.txpool = methods[0]
+		} else {
+			d.txpool = "none"
 		}
 		d.synced = true
 		d.mu.Unlock()
+		if len(methods) == 0 {
+			return nil
+		}
 
 		select {
 		case <-time.After(syncInterval):
@@ -348,11 +377,136 @@ func (d *daemon) syncTxpool(ctx context.Context, c *rpc.Client) error {
 	}
 }
 
+// mergeInspect merges the node's pool from txpool_inspect.  It has all we
+// need: for EIP-1559 txs its gas price is the fee cap.  It is much smaller
+// than txpool_content, which over a slow link can exceed geth's 10s write
+// timeout and then arrives truncated.
+func (d *daemon) mergeInspect(ctx context.Context, c *serialClient) error {
+	var content struct {
+		Pending map[common.Address]map[string]string `json:"pending"`
+		Queued  map[common.Address]map[string]string `json:"queued"`
+	}
+	if err := c.CallContext(ctx, &content, txpoolInspect); err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entries, parsed := 0, 0
+	for _, txs := range []map[common.Address]map[string]string{content.Pending, content.Queued} {
+		for from, byNonce := range txs {
+			for nonce, entry := range byNonce {
+				entries++
+				n, err := strconv.ParseUint(nonce, 10, 64)
+				m := inspectRe.FindStringSubmatch(entry)
+				if err != nil || m == nil {
+					continue
+				}
+				parsed++
+				value, _ := new(big.Int).SetString(m[1], 10)
+				gas, _ := strconv.ParseUint(m[2], 10, 64)
+				price, _ := new(big.Int).SetString(m[3], 10)
+				gwei, _ := new(big.Float).SetInt(price).Float64()
+				// The blob fee of blob txs is missing, which only
+				// underestimates the cost.
+				cost := price.Mul(price, new(big.Int).SetUint64(gas))
+				cost.Add(cost, value)
+				// the subscription may already have delivered a replacement
+				d.pool.add(from, n, tx{Gas: gas, FeeCap: gwei / 1e9, LastSeen: now, Cost: cost}, false)
+			}
+		}
+	}
+	if entries > 0 && parsed == 0 {
+		return fmt.Errorf("%w, e.g. %.200q", errUnparsable, sampleEntry(content.Pending, content.Queued))
+	}
+	return nil
+}
+
+// sampleEntry returns some txpool_inspect entry, for the log.
+func sampleEntry(pools ...map[common.Address]map[string]string) string {
+	for _, txs := range pools {
+		for _, byNonce := range txs {
+			for _, entry := range byNonce {
+				return entry
+			}
+		}
+	}
+	return ""
+}
+
+// mergeBesu merges the node's pool from Besu's
+// txpool_besuPendingTransactions, which returns full transaction objects
+// (of all txs in the pool, not only the executable ones).  Unlike geth,
+// Besu keeps txs whose sender's balance no longer covers them, so they are
+// dropped here, together with the sender's later txs.
+func (d *daemon) mergeBesu(ctx context.Context, c *serialClient) error {
+	var txs []rpcTx
+	if err := c.CallContext(ctx, &txs, txpoolBesu, besuMaxTxs); err != nil {
+		return err
+	}
+	var senders []common.Address
+	seen := make(map[common.Address]bool)
+	for i := range txs {
+		if !seen[txs[i].From] {
+			seen[txs[i].From] = true
+			senders = append(senders, txs[i].From)
+		}
+	}
+	balances, err := getBalances(ctx, c, senders, "latest")
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := range txs {
+		// the subscription may already have delivered a replacement
+		d.pool.add(txs[i].From, uint64(txs[i].Nonce), txs[i].tx(now), false)
+	}
+	dropped := 0
+	for i, addr := range senders {
+		if balances[i] != nil {
+			dropped += d.pool.checkBalance(addr, balances[i], math.MaxInt64)
+		}
+	}
+	if dropped > 0 {
+		log.Printf("%s: dropped %d unaffordable txs", txpoolBesu, dropped)
+	}
+	return nil
+}
+
+// getBalances returns the balances of addrs at block at (a tag or a
+// {"blockHash": ...} object), nil for those the node failed to return.
+func getBalances(ctx context.Context, c *serialClient, addrs []common.Address, at any) ([]*big.Int, error) {
+	res := make([]*big.Int, len(addrs))
+	for start := 0; start < len(addrs); start += lookupBatch {
+		chunk := addrs[start:min(len(addrs), start+lookupBatch)]
+		balances := make([]hexutil.Big, len(chunk))
+		batch := make([]rpc.BatchElem, len(chunk))
+		for i, addr := range chunk {
+			batch[i] = rpc.BatchElem{
+				Method: "eth_getBalance",
+				Args:   []any{addr, at},
+				Result: &balances[i],
+			}
+		}
+		if err := c.BatchCallContext(ctx, batch); err != nil {
+			return nil, fmt.Errorf("eth_getBalance: %w", err)
+		}
+		for i := range chunk {
+			if batch[i].Error == nil {
+				res[start+i] = balances[i].ToInt()
+			}
+		}
+	}
+	return res, nil
+}
+
 // checkBalances periodically drops the txs the node no longer reports
 // whose sender can't pay for them any more.  The node drops such txs
 // itself, but we keep the txs the node forgets, e.g. when it restarts or
 // evicts them, so we must check them ourselves.
-func (d *daemon) checkBalances(ctx context.Context, c *rpc.Client) error {
+func (d *daemon) checkBalances(ctx context.Context, c *serialClient) error {
 	ticker := time.NewTicker(balanceInterval)
 	defer ticker.Stop()
 	for {
@@ -375,18 +529,9 @@ func (d *daemon) checkBalances(ctx context.Context, c *rpc.Client) error {
 			d.mu.Lock()
 			head := d.head
 			d.mu.Unlock()
-			balances := make([]hexutil.Big, len(chunk))
-			batch := make([]rpc.BatchElem, len(chunk))
-			at := map[string]any{"blockHash": head.Hash}
-			for i, addr := range chunk {
-				batch[i] = rpc.BatchElem{
-					Method: "eth_getBalance",
-					Args:   []any{addr, at},
-					Result: &balances[i],
-				}
-			}
-			if err := c.BatchCallContext(ctx, batch); err != nil {
-				return fmt.Errorf("eth_getBalance: %w", err)
+			balances, err := getBalances(ctx, c, chunk, map[string]any{"blockHash": head.Hash})
+			if err != nil {
+				return err
 			}
 			d.mu.Lock()
 			// A new block may have raised a balance: query the chunk
@@ -394,9 +539,9 @@ func (d *daemon) checkBalances(ctx context.Context, c *rpc.Client) error {
 			same := d.head.Hash == head.Hash
 			if same {
 				for i, addr := range chunk {
-					if batch[i].Error == nil {
+					if balances[i] != nil {
 						checked++
-						dropped += d.pool.checkBalance(addr, balances[i].ToInt(), cutoff)
+						dropped += d.pool.checkBalance(addr, balances[i], cutoff)
 					}
 				}
 			}
